@@ -681,52 +681,137 @@ function floodContext(siteId, gh){
   let dist = next ? `${(next[1]-gh).toFixed(2)} ft below ${next[0]} stage` : (ladder.length?`above all defined stages`:"");
   return `<div class="fstage ${cls}">${cat}${dist?` &middot; ${dist}`:""}<br>Threshold source: ${escapeHTML(t.source)} &middot; verified ${fmtTime(t.verifiedAt)} &middot; ${escapeHTML(t.datum||"Datum not recorded")}</div>`;
 }
+const WATER_UNITS = {"00065":"ft", "00060":"ft^3/s", "00010":"deg C"};
+const WATER_SERIES = {
+  "04159130":{"00065":"53ecac08a2b3410aad7378a18d67c6ac","00060":"b14488fea8a246058f1d4ae2756ac635"},
+  "04160600":{"00065":"90731618c2224041b866e06a8f4804cc","00060":"a5d050ebb72349e3a2f76bc9613bb085"}
+};
+const WATER_AGE_MIN = 120;
+let waterRefreshRunning = false, WALL_NOAA_WATER=null;
+
+function usgsWaterUrl(now=Date.now()){
+  // Round down to minute for stable URLs; open end includes the most recent observation.
+  const start=new Date(Math.floor(now/60000)*60000-86400000).toISOString();
+  const q=new URLSearchParams({
+    monitoring_location_id:USGS_SITES.map(s=>"USGS-"+s.id).join(","),
+    parameter_code:Object.keys(WATER_UNITS).join(","),
+    datetime:start+"/..", limit:"1000", f:"json"
+  });
+  return "https://api.waterdata.usgs.gov/ogcapi/v1/collections/continuous/items?"+q;
+}
+
+function waterNumber(v){
+  if(typeof v==="number")return Number.isFinite(v)?v:null;
+  if(typeof v!=="string" || !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(v.trim()))return null;
+  const n=Number(v);
+  return Number.isFinite(n)?n:null;
+}
+
+function recentWater(t,now=Date.now()){
+  const ts=Date.parse(t);
+  return Number.isFinite(ts)&&ts<=now+5*60000&&now-ts<=WATER_AGE_MIN*60000;
+}
+
+function parseUsgsWater(d,now=Date.now()){
+  if(d?.type!=="FeatureCollection"||!Array.isArray(d.features))throw Error("Unexpected USGS response");
+  // Never treat the first, possibly oldest, page as the complete station picture.
+  if(d.links?.some(l=>l.rel==="next")||d.features.length>=1000)throw Error("Incomplete USGS response");
+  const groups={};
+  for(const {properties:p} of d.features){
+    const sid=USGS_SITES.find(s=>p?.monitoring_location_id==="USGS-"+s.id)?.id;
+    const code=p?.parameter_code;
+    if(!sid||!Object.hasOwn(WATER_UNITS,code)||p.statistic_id!=="00011"||typeof p.time_series_id!=="string"||!p.time_series_id)continue;
+    const expected=WATER_SERIES[sid][code];
+    if(expected && p.time_series_id!==expected)continue;
+    const v=waterNumber(p.value), ts=Date.parse(p.time);
+    if(v==null||v===-999999||v===-9999||!Number.isFinite(ts)||ts>now+5*60000)continue;
+    const unitOk=p.unit_of_measure===WATER_UNITS[code]||(code==="00010"&&p.unit_of_measure==="°C");
+    if(!unitOk)continue;
+    const samples=((groups[sid]??={})[code]??=new Map());
+    if(!samples.has(p.time_series_id))samples.set(p.time_series_id,new Map());
+    const series=samples.get(p.time_series_id);
+    const existing=series.get(ts);
+    if(existing && existing.v!==v)throw Error("Conflicting USGS observations");
+    series.set(ts,{t:new Date(ts).toISOString(),ts,v,q:p.approval_status,qualifier:p.qualifier});
+  }
+  const byId={};
+  for(const [sid,codes] of Object.entries(groups)){
+    for(const [code,series] of Object.entries(codes)){
+      if(series.size!==1)continue; // Do not splice measurements from different sensors.
+      const points=Array.from(series.values().next().value.values()).sort((a,b)=>a.ts-b.ts);
+      const last=points.at(-1), hour=last.ts-3600000;
+      const prior=points.slice(0,-1).reduce((best,p)=>!best||Math.abs(p.ts-hour)<Math.abs(best.ts-hour)?p:best,null);
+      (byId[sid]??={})[code]={...last,prev:prior&&Math.abs(prior.ts-hour)<=15*60000?prior.v:null,series:points.slice(-96).map(p=>p.v)};
+    }
+  }
+  return byId;
+}
+
+function parseNoaaWater(d,now=Date.now()){
+  if(String(d?.metadata?.id)!==NOAA_WL_STATION || !Array.isArray(d.data))return null;
+  return d.data.reduce((best,row)=>{
+    if(typeof row.t!=="string"||!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(row.t))return best;
+    const t=row.t.replace(" ","T")+":00Z", ts=Date.parse(t), v=waterNumber(row.v);
+    return v!=null&&v!==-99999&&Number.isFinite(ts)&&ts<=now+5*60000&&(!best||ts>best.ts)
+      ? {v,t,ts,q:row.q==="p"?"Preliminary":row.q==="v"?"Verified":null}:best;
+  },null);
+}
+
+function waterReading(o){
+  return fmtTime(o.t)+" ET &middot; "+ageLabel(o.t,WATER_AGE_MIN)+(o.q?" &middot; "+escapeHTML(o.q):"")+
+    (o.qualifier?" &middot; qualifier: "+escapeHTML(o.qualifier):"");
+}
+function waterSecondary(o,format){
+  return o?format(o.v)+'<div class="small muted">'+waterReading(o)+'</div>':"&mdash;";
+}
+
+function renderWater(byId,noaa,{usgsPending=false,noaaPending=false}={}){
+  const el=document.getElementById("water");
+  let rows=USGS_SITES.map(s=>{
+    const r=byId[s.id]||{},gh=r["00065"],q=r["00060"],wt=r["00010"];
+    const delta=gh&&recentWater(gh.t)&&gh.prev!=null?gh.v-gh.prev:null;
+    const arr=delta==null?"":delta>0.05?"&#9650;":delta<-.05?"&#9660;":"&#8594;";
+    const trend=delta==null?"":delta>0.05?"trend-up":delta<-.05?"trend-dn":"trend-flat";
+    return `<tr><td>${s.name}<div class="small muted"><a href="https://waterdata.usgs.gov/monitoring-location/USGS-${s.id}/" target="_blank" rel="noopener">USGS ${s.id}</a> &middot; ${gh?waterReading(gh):usgsPending?"Retrieving level":"Level unavailable"}<br>${s.id==="04159130"?"USGS reported level; verify station datum before comparison":"Local gauge height; station datum"}</div>${gh&&recentWater(gh.t)?floodContext(s.id,gh.v):""}</td>
+      <td class="num ${trend}">${gh?gh.v.toFixed(2)+" ft "+arr:"&mdash;"}<div>${gh&&recentWater(gh.t)&&gh.series.length>1?sparkline(gh.series):""}</div></td>
+      <td class="num">${waterSecondary(q,v=>Math.round(v).toLocaleString()+" cfs")}</td>
+      <td class="num">${waterSecondary(wt,v=>(v*9/5+32).toFixed(1)+"&deg;F")}</td></tr>`;
+  }).join("");
+  rows+=`<tr><td>Black River Mouth (Great Lakes)<div class="small muted"><a href="https://tidesandcurrents.noaa.gov/stationhome.html?id=${NOAA_WL_STATION}" target="_blank" rel="noopener">NOAA ${NOAA_WL_STATION}</a> &middot; elevation, IGLD 1985<br>${noaa?waterReading(noaa):noaaPending?"Retrieving level":"Level unavailable"}<br>Threshold unavailable &middot; flood status not assessed</div></td><td class="num">${noaa?noaa.v.toFixed(2)+" ft":"&mdash;"}</td><td class="num muted">&mdash;</td><td class="num muted">&mdash;</td></tr>`;
+  el.innerHTML=`<table><thead><tr><th>Gauge</th><th class="num">Level / trend</th><th class="num">Discharge</th><th class="num">Temp</th></tr></thead><tbody>${rows}</tbody></table>
+    <div class="small muted" style="margin-top:8px;">&#9650; rising &middot; &#9660; falling (~1 hr) &middot; sparkline = recent USGS samples (up to 24 hr). <a href="https://water.noaa.gov/wfo/DTX" target="_blank" rel="noopener">NWS flood forecasts &#8599;</a></div>`;
+  MAP_GAUGE_DATA=byId; WALL_NOAA_WATER=noaa;
+  if(!usgsPending&&!noaaPending){
+    const levels=[...USGS_SITES.map(s=>byId[s.id]?.["00065"]),noaa];
+    const times=[...Object.values(byId).flatMap(Object.values),noaa].filter(Boolean).map(o=>o.ts);
+    if(times.length){
+      stamp("upd-water");
+      feedOK("water",Math.min(...times),WATER_AGE_MIN);
+      if(levels.some(o=>!o||!recentWater(o.t)))feedPartial("water","Some level observations are delayed or unavailable");
+    }else{
+      // Keep each station's official link visible; never revive an old snapshot as a current reading.
+      delete SNAPSHOTS.water;
+      document.getElementById("upd-water").textContent="No readings retrieved";
+      feedDown("water");
+    }
+  }
+  renderMapGauges();
+  renderWallContent();
+}
+
 async function loadWater(){
-  const el = document.getElementById("water");
-  const sites = USGS_SITES.map(s=>s.id).join(",");
-  let rows = "";
+  if(waterRefreshRunning)return;
+  waterRefreshRunning=true;
+  let byId={},noaa=null,usgsPending=true,noaaPending=true;
+  const draw=()=>renderWater(byId,noaa,{usgsPending,noaaPending});
   try{
-    const url = `https://waterservices.usgs.gov/nwis/iv/?format=json&sites=${sites}&parameterCd=00065,00060,00010&period=P3D&siteStatus=all`;
-    const d = await getJSON(url);
-    const byId = {};
-    (d.value.timeSeries||[]).forEach(ts=>{
-      const sid = ts.sourceInfo.siteCode[0].value;
-      const code = ts.variable.variableCode[0].value;
-      const vals = ts.values[0].value;
-      if(!vals||!vals.length) return;
-      const valid=vals.filter(v=>Number.isFinite(+v.value) && +v.value!==+ts.variable.noDataValue);
-      if(!valid.length) return;
-      const nums = valid.map(v=>+v.value);
-      const last = valid[valid.length-1], prev = valid.length>3?valid[valid.length-4]:valid[0];
-      byId[sid]=byId[sid]||{}; byId[sid][code]={v:parseFloat(last.value), t:last.dateTime, prev:parseFloat(prev.value), series:nums.slice(-96)};
-    });
-    USGS_SITES.forEach(s=>{
-      const r = byId[s.id];
-      if(!r){ rows += `<tr><td>${s.name}</td><td class="num muted">no data</td><td class="num muted">&mdash;</td><td class="num muted">&mdash;</td></tr>`; return; }
-      const gh=r["00065"], q=r["00060"], wt=r["00010"];
-      let trend="trend-flat", arr="&#8594;";
-      if(gh){ const dl=gh.v-gh.prev; if(dl>0.05){trend="trend-up";arr="&#9650;";} else if(dl<-0.05){trend="trend-dn";arr="&#9660;";} }
-      const tempF = wt? (wt.v*9/5+32).toFixed(1)+"&deg;F":"&mdash;";
-      rows += `<tr>
-        <td>${s.name}<div class="small muted">USGS ${s.id} &middot; ${gh?fmtTime(gh.t):"No level observation"} &middot; ${gh?ageLabel(gh.t):"Unavailable"}<br>${s.id==="04159130"?"USGS reported level; verify station datum before comparison":"Local gauge height; station datum"}</div>${gh?floodContext(s.id,gh.v):""}</td>
-        <td class="num ${trend}">${gh?gh.v.toFixed(2)+" ft "+arr:"&mdash;"}<div>${gh?sparkline(gh.series):""}</div></td>
-        <td class="num">${q?Math.round(q.v).toLocaleString()+" cfs":"&mdash;"}</td>
-        <td class="num">${tempF}</td></tr>`;
-    });
-    let noaaRow="";
-    try{
-      const w = await getJSON(`https://api.tidesandcurrents.noaa.gov/api/prod/datagetter?date=latest&station=${NOAA_WL_STATION}&product=water_level&datum=IGLD&units=english&time_zone=gmt&format=json`);
-      if(w.data && w.data.length){ const dd=w.data[w.data.length-1];
-        noaaRow = `<tr><td>Black River Mouth (Great Lakes)<div class="small muted">NOAA ${NOAA_WL_STATION} &middot; elevation, IGLD 1985<br>${fmtTime(dd.t.replace(" ","T")+"Z")} &middot; ${ageLabel(dd.t.replace(" ","T")+"Z")}<br>Threshold unavailable &middot; flood status not assessed</div></td><td class="num">${parseFloat(dd.v).toFixed(2)} ft</td><td class="num muted">&mdash;</td><td class="num muted">&mdash;</td></tr>`;
-      }
-    }catch(e){}
-    el.innerHTML = `<table><thead><tr><th>Gauge</th><th class="num">Level / trend</th><th class="num">Discharge</th><th class="num">Temp</th></tr></thead><tbody>${rows}${noaaRow}</tbody></table>
-      <div class="small muted" style="margin-top:8px;">&#9650; rising &middot; &#9660; falling (last hr) &middot; sparkline = recent samples within the 72h query. <a href="https://water.noaa.gov/wfo/DTX" target="_blank" rel="noopener">NWS flood forecasts &#8599;</a></div>`;
-    const times=Object.values(byId).flatMap(r=>Object.values(r).map(v=>Date.parse(v.t))).filter(Number.isFinite);
-    if(!times.length) throw new Error("No valid gauge observations");
-    MAP_GAUGE_DATA=byId; stamp("upd-water"); feedOK("water", Math.min(...times), 120); renderMapGauges();
-    if(USGS_SITES.some(s=>!byId[s.id]?.["00065"]) || !noaaRow) feedPartial("water", "One or more gauge readings unavailable");
-  }catch(e){ el.innerHTML = `<div class="err">Gauge data unavailable (${e.message}). <a href="https://waterdata.usgs.gov/mi/nwis/rt" target="_blank" rel="noopener">Open USGS MI &#8599;</a></div>`; feedDown("water"); }
+    draw();
+    await Promise.all([
+      getJSON(usgsWaterUrl()).then(d=>{byId=parseUsgsWater(d);}).catch(()=>{}).finally(()=>{usgsPending=false;draw();}),
+      getJSON(`https://api.tidesandcurrents.noaa.gov/api/prod/datagetter?date=latest&station=${NOAA_WL_STATION}&product=water_level&datum=IGLD&units=english&time_zone=gmt&format=json`)
+        .then(d=>{noaa=parseNoaaWater(d);}).catch(()=>{}).finally(()=>{noaaPending=false;draw();})
+    ]);
+  }finally{waterRefreshRunning=false;}
 }
 
 /* ============================================================
@@ -855,8 +940,8 @@ async function toggleMapFullscreen(){const panel=document.getElementById('map-pa
 function setMapAddMode(on){MAP_ADD_MODE=!!on;document.getElementById('map-add').textContent=on?'Cancel placing pin':'Add location';document.getElementById('map-add').classList.toggle('on',!!on);if(MAP)MAP.getContainer().style.cursor=on?'crosshair':'';mapStatus(on?'Click the map to place a location, then enter its type, status, and report details.':'Pin placement cancelled.');}
 function renderMapGauges(){
   if(!GAUGE_LAYER)return;GAUGE_LAYER.clearLayers();
-  USGS_SITES.forEach(s=>{const data=MAP_GAUGE_DATA[s.id]||{},gh=data['00065'],q=data['00060'];const delta=gh?gh.v-gh.prev:0;const trend=!gh?'Unavailable':delta>0.05?'Rising':delta<-.05?'Falling':'Steady';
-    const popup=`<b>${escapeHTML(s.name)}</b><br>USGS ${s.id}<br>${gh?'Level: '+gh.v.toFixed(2)+' ft<br>Observed '+fmtTime(gh.t)+' ET · '+ageLabel(gh.t):'Level unavailable'}<br>Trend: ${trend}${q?'<br>Discharge: '+Math.round(q.v).toLocaleString()+' cfs':''}<br>Gauge feed: ${escapeHTML(feedLabel('water'))}${gh?floodContext(s.id,gh.v):''}<p><a href="https://waterdata.usgs.gov/monitoring-location/${s.id}/" target="_blank" rel="noopener">Official gauge details ↗</a></p>`;
+  USGS_SITES.forEach(s=>{const data=MAP_GAUGE_DATA[s.id]||{},gh=data['00065'],q=data['00060'];const delta=gh&&recentWater(gh.t)&&gh.prev!=null?gh.v-gh.prev:null;const trend=delta==null?'Unavailable':delta>0.05?'Rising':delta<-.05?'Falling':'Steady';
+    const popup=`<b>${escapeHTML(s.name)}</b><br>USGS ${s.id}<br>${gh?'Level: '+gh.v.toFixed(2)+' ft<br>Observed '+fmtTime(gh.t)+' ET · '+ageLabel(gh.t):'Level unavailable'}<br>Trend: ${trend}${q?'<br>Discharge: '+Math.round(q.v).toLocaleString()+' cfs':''}<br>Gauge feed: ${escapeHTML(feedLabel('water'))}${gh&&recentWater(gh.t)?floodContext(s.id,gh.v):''}<p><a href="https://waterdata.usgs.gov/monitoring-location/${s.id}/" target="_blank" rel="noopener">Official gauge details ↗</a></p>`;
     L.circleMarker([s.lat,s.lon],{radius:8,color:'#0878a3',fillColor:'#27b9eb',fillOpacity:.95,weight:2}).bindPopup(popup).addTo(GAUGE_LAYER);
   });
 }
@@ -1109,7 +1194,12 @@ function renderWallContent(){
     const forecast=[...document.querySelectorAll('#forecast .fc')].slice(0,4).map(p=>'<div class="wall-period"><b>'+escapeHTML(p.querySelector('.nm')?.textContent||'')+'</b><strong>'+escapeHTML(p.querySelector('.tm')?.textContent||'')+'</strong>'+escapeHTML(wallShort(p.querySelector('.ds')?.textContent,65))+'</div>').join('');
     fill('wall-weather-alerts','Weather alerts',wallAlerts(),wallDataStatus('alerts'));
     fill('wall-weather-forecast','Next forecast periods','<div class="wall-forecast">'+(forecast||'Forecast unavailable')+'</div>',wallDataStatus('forecast'));
-    fill('wall-weather-water','River gauges',USGS_SITES.map(s=>{const g=MAP_GAUGE_DATA[s.id]?.['00065'];return '<p><b>'+escapeHTML(s.name)+'</b><br>'+escapeHTML(g?g.v.toFixed(2)+' ft · observed '+wallAge(g.t):'Reading unavailable')+'</p>';}).join(''),wallDataStatus('water'));
+    const gaugeRows=USGS_SITES.map(s=>({name:s.name,source:"USGS "+s.id,obs:MAP_GAUGE_DATA[s.id]?.["00065"]}));
+    gaugeRows.push({name:"Black River Mouth",source:"NOAA · IGLD 1985",obs:WALL_NOAA_WATER});
+    fill('wall-weather-water','River gauges',gaugeRows.map(({name,source,obs})=>{
+      const value=obs?obs.v.toFixed(2)+' ft · '+(recentWater(obs.t)?'Observed ':'Delayed · observed ')+wallAge(obs.t):'Reading unavailable';
+      return '<p><b>'+escapeHTML(name)+'</b><br>'+escapeHTML(source+' · '+value)+'</p>';
+    }).join(''),wallDataStatus('water'));
   }
   if(WALL_PAGE===2)document.getElementById('wall-infrastructure').innerHTML=wallHazard('power','Power impacts')+wallHazard('roads','Roads / closures')+wallHazard('border','Blue Water Bridge')+wallCard('Resources / next briefing','<p><b>Needs:</b> '+escapeHTML(wallShort(o.needs||'Not recorded',160))+'</p><p class="wall-briefing">Next briefing: '+escapeHTML(o.briefing?fmtTime(o.briefing)+' ET':'Not recorded')+'</p>',o.confirmedAt?'Overview updated '+wallAge(o.confirmedAt):'Overview not verified');
   if(WALL_PAGE===3)document.getElementById('wall-response').innerHTML=CFG.esf.map(row=>{const r=OPS.esf?.[row[0]]||{};return '<article class="wall-esf"><h3>'+escapeHTML(row[0]+' · '+row[1])+'</h3><strong>'+escapeHTML(r.confirmedAt?ESF_LABEL[row[2]]:'Not verified')+'</strong><p>'+escapeHTML(wallShort(r.needs||'Needs not recorded',55))+'</p><div class="wall-meta">'+escapeHTML(wallManualStatus(r,240))+'</div></article>';}).join('');
